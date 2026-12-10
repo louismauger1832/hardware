@@ -8,10 +8,8 @@ from zoneinfo import ZoneInfo
 ROOT = os.path.dirname(os.path.abspath(__file__))
 ALERT_DROP = 0.07   # baisse >= 7 % vs médiane des 7 derniers jours => pointer vers Amazon
 GAP_HOURS = 4       # relevés toutes les 3 h : au-delà, on signale un trou
-CAT_ORDER = ["CPU", "GPU", "Carte mère", "RAM", "Stockage", "Alimentation", "Boîtier", "Refroidissement"]
+CAT_ORDER = ["Carte mère", "Alimentation", "Boîtier"]
 SHOP_CLS = {"LDLC": "s1", "Materiel.net": "s2", "Rue du Commerce": "s3", "TopAchat": "s4"}
-GAMME_ORDER = {"bas": 0, "base": 0, "milieu": 1, "haut": 2}
-# onglet « Achats restants » : prix relevés à la main dans config/achats_restants.csv
 
 
 def rd(path):
@@ -21,7 +19,6 @@ def rd(path):
 
 prices, runs = rd("data/prices.csv"), rd("data/runs.csv")
 products = {r["id"]: r for r in rd("config/products.csv")}
-configs = rd("config/configs.csv")
 esc = html.escape
 fmt = lambda v: "—" if v is None else f"{v:,.2f} €".replace(",", " ").replace(".", ",")
 pct = lambda v: "n/d" if v is None else f"{v:+.1f} %".replace(".", ",")
@@ -45,21 +42,6 @@ for ts in stamps:
     for pid in products:
         if (ts, pid) in best:
             series[pid].append((datetime.fromisoformat(ts), float(best[(ts, pid)]["prix_eur"])))
-
-
-def sum_series(comp):
-    """Somme des meilleurs prix des composants, à chaque relevé où tous ont un prix connu."""
-    last, pts = {}, []
-    for ts in stamps:
-        for pid in comp:
-            if (ts, pid) in best:
-                last[pid] = float(best[(ts, pid)]["prix_eur"])
-        if all(p in last for p in comp):
-            pts.append((datetime.fromisoformat(ts), sum(last[p] for p in comp)))
-    return pts
-
-
-cfg_series = {c["config_id"]: sum_series(c["composants"].split("|")) for c in configs}
 
 
 def stats(pts):
@@ -191,101 +173,69 @@ if age and age > timedelta(hours=GAP_HOURS):
 warn += [f"{b} : {s}" for b, s in health if s != "ok"]
 alerts = []
 
-# --- onglet Configurations ----------------------------------------------------------------------------------
-groups = []
-for c in configs:
-    if c["groupe"] not in groups:
-        groups.append(c["groupe"])
-cfg_html = ""
-for g in groups:
-    cards = ""
-    for c in [c for c in configs if c["groupe"] == g]:
-        pts = cfg_series[c["config_id"]]
-        s = stats(pts)
-        if s and s["drop"] is not None:
-            alerts.append(f'{c["libelle"]} : {pct(s["drop"])}')
-        bmin, bmax = int(c["budget_min"]), int(c["budget_max"])
-        inb = "" if not s else ('<span class="tag">Dans le budget</span>' if bmin <= s["cur"] <= bmax else '<span class="tag off">Hors budget</span>')
-        rows, missing = "", []
-        for pid in c["composants"].split("|"):
-            if pid not in last_best:
-                missing.append(products[pid]["libelle"])
-                continue
-            rows += comp_row(pid)
-        total = f'<tr class="tot"><td colspan="4">Total</td><td class="num"><b>{fmt(s["cur"]) if s else "—"}</b></td></tr>' if s else ""
-        miss = f'<p class="muted">Sans offre pour l’instant : {esc(", ".join(missing))}. Le total apparaît dès que tout est disponible.</p>' if missing else ""
-        cards += f'''<article class="card"><header><h3>{esc(c["libelle"])}</h3>
-          <div class="tags"><span class="tag">{bmin}–{bmax} €</span>{inb}{badge(s)}</div></header>
-          {statline(s)}{chart([("Total", pts, "line")])}
-          <details><summary>Dérouler la configuration complète</summary>{miss}
-          <div class="tw"><table><thead><tr><th>Composant</th><th>Boutique</th><th>Tendance</th><th class="num">7 j</th><th class="num">Prix</th></tr></thead>{rows}{total}</table></div></details></article>'''
-    cfg_html += f'<h3 class="grp">{esc(g)}</h3><div class="cfgs">{cards}</div>'
-
-# --- onglet Composants -------------------------------------------------------------------------------------
+# --- page unique : les composants à acheter (config/products.csv) ----------------------------------------
+# Règle définitive (voir CLAUDE.md) : le site ne montre que la carte mère micro-ATX, l'alimentation 550 W
+# et les boîtiers à grande capacité de disques durs (baies internes, pas de hot-swap).
 cats = defaultdict(list)
 for pid, p in products.items():
     cats[p["categorie"]].append(pid)
 cat_names = [c for c in CAT_ORDER if c in cats] + [c for c in cats if c not in CAT_ORDER]
-cat_btns, plists, panels = "", "", ""
+
+
+def total_series():
+    """Somme, à chaque relevé, du meilleur prix connu de chaque catégorie (boîtier : l'option la moins chère)."""
+    last, pts = {}, []
+    for ts in stamps:
+        for pid in products:
+            if (ts, pid) in best:
+                last[pid] = float(best[(ts, pid)]["prix_eur"])
+        per_cat = [min((last[p] for p in cats[c] if p in last), default=None) for c in cat_names]
+        if all(v is not None for v in per_cat):
+            pts.append((datetime.fromisoformat(ts), sum(per_cat)))
+    return pts
+
+
+tot_pts = total_series()
+tot_s = stats(tot_pts)
+if tot_s and tot_s["drop"] is not None:
+    alerts.append(f'Total : {pct(tot_s["drop"])}')
+rows, missing = "", []
 for cat in cat_names:
-    pids = sorted(cats[cat], key=lambda x: (GAMME_ORDER.get(products[x]["gamme"], 9), products[x]["libelle"]))
-    cat_btns += f'<button type="button" data-cat="{slug(cat)}">{esc(cat)}</button>'
-    plists += f'<div class="pl" data-cat="{slug(cat)}">' + "".join(
-        f'<button type="button" data-pid="{pid}">{esc(products[pid]["libelle"])}</button>' for pid in pids) + "</div>"
+    pids = [p for p in cats[cat] if p in last_best]
+    if not pids:
+        missing.append(cat)
+        continue
+    pick = min(pids, key=lambda p: float(last_best[p]["prix_eur"]))
+    rows += comp_row(pick)
+tot_row = (f'<tr class="tot"><td colspan="4">Total</td><td class="num"><b>{fmt(tot_s["cur"])}</b></td></tr>' if tot_s else "")
+miss = (f'<p class="muted">Sans offre pour l’instant : {esc(", ".join(missing))}. Le total apparaît dès que tout a un prix.</p>' if missing else "")
+summary_html = f'''<article class="card sum"><header><h3>{len(cat_names)} composants à acheter</h3>
+  <div class="tags">{"".join(f'<span class="tag">{esc(c)}</span>' for c in cat_names)}{badge(tot_s)}</div></header>
+  {statline(tot_s)}{chart([("Total", tot_pts, "line")])}{miss}
+  <div class="tw"><table><thead><tr><th>Composant</th><th>Meilleure offre</th><th>Tendance</th><th class="num">7 j</th><th class="num">Prix</th></tr></thead>{rows}{tot_row}</table></div>
+  <p class="muted">Boîtier : l’option la moins chère du moment parmi celles suivies ci-dessous.</p></article>'''
+
+sections = ""
+for cat in cat_names:
+    pids = sorted(cats[cat], key=lambda x: products[x]["libelle"])
+    cards = ""
     for pid in pids:
         s = stats(series[pid])
         if s and s["drop"] is not None:
             alerts.append(f'{products[pid]["libelle"]} : {pct(s["drop"])}')
-        panels += product_card(pid, cat, "pp card", f' data-pid="{pid}" data-cat="{slug(cat)}"')
-
-# --- onglet Achats restants (prix relevés à la main dans config/achats_restants.csv, prix vide = non vérifié) ---
-achats = rd("config/achats_restants.csv")
-achats_html = ""
-if achats:
-    _dates = sorted({a["date_releve"] for a in achats if a["date_releve"]})
-    _date_txt = datetime.fromisoformat(_dates[-1]).strftime("%d/%m/%Y") if _dates else "—"
-    _rows, _best, _comps = "", {}, []
-    for a in achats:
-        c = a["composant"]
-        if c not in _comps:
-            _comps.append(c)
-        prix = float(a["prix_eur"]) if a["prix_eur"] else None
-        if prix is not None:
-            _best[c] = min(_best.get(c, prix), prix)
-        d = datetime.fromisoformat(a["date_releve"]).strftime("%d/%m/%Y") if a["date_releve"] else "—"
-        lien = f'<a href="{esc(a["url"])}" rel="noopener" target="_blank">voir</a>' if a["url"] else "—"
-        note = f'<small>{esc(a["note"])}</small>' if a["note"] else ""
-        _rows += (f'<tr><td class="nw">{esc(c)}</td><td>{esc(a["reference"])}{note}</td>'
-                  f'<td class="num">{fmt(prix) if prix is not None else "non vérifié"}</td><td class="nw">{esc(a["site"])}</td>'
-                  f'<td class="nw">{d}</td><td>{lien}</td></tr>')
-    _verif = [c for c in _comps if c in _best]
-    _manq = [c for c in _comps if c not in _best]
-    _tot_lbl = "Total des prix vérifiés" + (" (partiel)" if _manq else "")
-    _tot_det = " + ".join(f"{esc(c)} {fmt(_best[c])}" for c in _verif) + (f" · hors {esc(', '.join(_manq))} (non vérifié)" if _manq else "")
-    achats_html = (
-        f'<h3 class="grp">Achats restants · prix relevés le {_date_txt}</h3>'
-        f'<div class="card"><header><h3>{len(_comps)} composants à acheter</h3><div class="tags">'
-        + "".join(f'<span class="tag{"" if c in _best else " off"}">{esc(c)}</span>' for c in _comps)
-        + f'</div></header><div class="tw"><table><thead><tr><th>Composant</th><th>Référence</th><th class="num">Prix relevé</th>'
-        f'<th>Site</th><th>Date du relevé</th><th>Lien</th></tr></thead><tbody>{_rows}'
-        f'<tr class="tot"><td colspan="2"><b>{_tot_lbl}</b><small>meilleur prix par composant : {_tot_det}</small></td>'
-        f'<td class="num"><b>{fmt(sum(_best[c] for c in _verif)) if _verif else "—"}</b></td><td colspan="3"></td></tr></tbody></table></div></div>'
-        '<div class="notice warn">Les prix changent souvent : vérifie la date du relevé et le prix sur le site avant d’acheter. '
-        '« non vérifié » signifie qu’aucun prix fiable n’a été confirmé sur deux sources.</div>')
-achats_tab = '<button type="button" role="tab" data-v="achats">Achats restants</button>' if achats_html else ""
+        cards += product_card(pid, cat, "card")
+    sections += f'<h3 class="grp">{esc(cat)}</h3><div class="cfgs">{cards}</div>'
 
 alert_box = (f'<div class="notice alert"><b>Baisse notable détectée — pense à regarder les prix sur Amazon.</b><br>'
              + "<br>".join(esc(a) for a in alerts) + "</div>") if alerts else ""
 warn_box = f'<div class="notice warn">{"<br>".join(esc(w) for w in warn)}</div>' if warn else ""
-last_txt = f"{datetime.fromisoformat(last_ts):%d/%m/%Y à %H:%M}" if last_ts else "aucun relevé"
 _now = datetime.now(ZoneInfo("Europe/Paris"))
-gen_txt = _now.strftime("%d/%m/%Y à %H:%M")
 gen_short = _now.strftime("%d/%m %H:%M")
 last_short = f"{datetime.fromisoformat(last_ts):%d/%m · %H:%M}" if last_ts else "—"
 age_txt = (f"il y a {int(age.total_seconds() // 3600)} h {int(age.total_seconds() % 3600 // 60):02d}" if age else "aucun relevé")
 shops_ok = sum(1 for _, st in health if st == "ok")
 shops_bad = shops_ok != len(health)
-n_cfg = len(configs)
+shop_names = ", ".join(b for b, _ in health) or "aucune boutique"
 
 CSS = """
 :root{--bg:#fff;--bg2:#f2f2f2;--card:#fff;--card2:#fff;--chip:#f4f4f4;--ink:#000;--mut:#555;--acc:#000;--soft:#999;--line:#000;--alert:#d10000;--ok:#00873c;--hi:#ffd400;
@@ -328,7 +278,7 @@ nav.top button:hover{color:var(--ink)}nav.top button[aria-selected=true]{backgro
 .pills{display:flex;flex-wrap:wrap;gap:7px;margin:18px 0 0}.pills.sub{margin-top:10px}
 .pills button{font:inherit;font-size:13px;background:var(--card);border:1px solid var(--line);color:var(--mut);border-radius:99px;padding:6px 15px;cursor:pointer;box-shadow:0 1px 2px rgba(18,32,52,.05);transition:all .2s}
 .pills button:hover{border-color:var(--soft);color:var(--ink);transform:translateY(-1px)}.pills button[aria-selected=true]{background:linear-gradient(135deg,var(--acc),var(--s1));border-color:transparent;color:var(--card);box-shadow:0 6px 14px -6px var(--s1)}
-.pp{margin-top:24px;max-width:780px}
+.pp{margin-top:24px;max-width:780px}.card.sum{max-width:780px}
 .js .view,.js .pl,.js .pp{display:none}.js .view.on,.js .pl.on,.js .pp.on{display:block}.js .pl.on{display:flex}.pl{flex-wrap:wrap;gap:7px}
 /* thème noir et blanc */
 .card,.hero,.kpi,nav.top,.pills button,.notice,.stats>div,.lg{border-width:2px;border-color:#000}.card,.hero{border-radius:6px}.kpi,.stats>div{border-radius:4px;box-shadow:none}
@@ -359,46 +309,23 @@ footer{margin-top:56px;font-size:12.5px;color:var(--mut);max-width:780px}
 JS = """
 (function(){
  var $=function(s,r){return [].slice.call((r||document).querySelectorAll(s))};
- var views=$('.view'),top=document.querySelector('nav.top');if(!views.length||!top)return;
  document.documentElement.classList.add('js');
- var cats=$('.pills.cats button'),pls=$('.pl'),pps=$('.pp'),state={v:'configurations',c:null,p:null};
- function sel(btns,key,val){btns.forEach(function(b){b.setAttribute('aria-selected',b.dataset[key]===val)})}
- var io='IntersectionObserver' in window?new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){e.target.__chs.forEach(function(c){c.classList.add('in')});io.unobserve(e.target)}})},{threshold:.2}):null;
- function reveal(){$('.view.on .ch').forEach(function(c){if(!c.getClientRects().length)return;c.classList.remove('in');var t=c.parentNode;if(!t.__chs||t.__chs.indexOf(c)<0)t.__chs=(t.__chs||[]).concat([c]);if(io){io.unobserve(t);io.observe(t)}else c.classList.add('in')})}
- function tap(b){b.classList.remove('tap');void b.offsetWidth;b.classList.add('tap')}
- function render(){
-  views.forEach(function(v){v.classList.toggle('on',v.id==='v-'+state.v)});sel($('button',top),'v',state.v);
-  if(state.v==='composants'){
-   if(!cats.some(function(b){return b.dataset.cat===state.c}))state.c=cats[0].dataset.cat;
-   var pl=pls.filter(function(x){return x.dataset.cat===state.c})[0];
-   if(!pl.querySelector('[data-pid="'+state.p+'"]'))state.p=pl.children[0].dataset.pid;
-   pls.forEach(function(x){x.classList.toggle('on',x===pl)});sel(cats,'cat',state.c);sel($('button',pl),'pid',state.p);
-   pps.forEach(function(x){x.classList.toggle('on',x.dataset.pid===state.p)});
-  }
-  reveal();
-  try{history.replaceState(null,'','#'+(state.v==='composants'?'composants/'+state.c+'/'+state.p:state.v))}catch(e){}
- }
- function fromHash(){var h=location.hash.slice(1).split('/');state.v=['composants','achats'].indexOf(h[0])>=0?h[0]:'configurations';state.c=h[1]||state.c;state.p=h[2]||state.p;render()}
- $('button',top).forEach(function(b){b.onclick=function(){tap(b);state.v=b.dataset.v;render()}});
- cats.forEach(function(b){b.onclick=function(){tap(b);state.c=b.dataset.cat;state.p=null;render()}});
- $('.pl button').forEach(function(b){b.onclick=function(){tap(b);state.p=b.dataset.pid;render()}});
- $('details').forEach(function(d){d.addEventListener('toggle',function(){$('.ch',d).forEach(function(c){c.classList.remove('in');if(d.open){void c.getBoundingClientRect();c.classList.add('in')}})})});
- window.addEventListener('hashchange',fromHash);fromHash();
+ var chs=$('.ch');
+ if(!('IntersectionObserver' in window)){chs.forEach(function(c){c.classList.add('in')});return}
+ var io=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}})},{threshold:.2});
+ chs.forEach(function(c){io.observe(c)});
 })();
 """
 page = f'''<!doctype html><html lang="fr"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Suivi prix hardware AM4</title><style>{CSS}</style></head><body><main>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Achats restants</title><style>{CSS}</style></head><body><main>
 <div class="hero"><div class="brand"><div class="logo"><svg viewBox="0 0 24 24"><path d="M3 17l5-6 4 3 8-9"/><path d="M15 5h5v5"/></svg></div>
-<div><h1>Suivi prix hardware</h1><p class="sub">PC AM4 · DDR4 · LDLC, Materiel.net, Rue du Commerce (+ TopAchat pour la RTX 5060)</p></div></div>
+<div><h1>Achats restants</h1><p class="sub">Carte mère micro-ATX · alimentation 550 W · boîtier grande capacité disques</p></div></div>
 <div class="kpis"><div class="kpi"><span>Dernier relevé</span><b>{last_short}</b><small class="muted">{age_txt}</small></div>
-<div class="kpi"><span>Relevés</span><b>{len(stamps)}</b><small class="muted">{n_cfg} configs · {len(products)} composants</small></div>
+<div class="kpi"><span>Total</span><b>{fmt(tot_s["cur"]) if tot_s else "—"}</b><small class="muted">{tot_s["n"] if tot_s else 0} relevé(s) complet(s)</small></div>
 <div class="kpi"><span>Boutiques</span><b><i class="dotst{" bad" if shops_bad else ""}"></i>{shops_ok}/{len(health)} ok</b><small class="muted">généré {gen_short}</small></div></div></div>
 {alert_box}{warn_box}
-<nav class="top" role="tablist"><button type="button" role="tab" data-v="configurations">Configurations</button><button type="button" role="tab" data-v="composants">Composants</button>{achats_tab}</nav>
-<section class="view" id="v-configurations">{cfg_html}</section>
-<section class="view" id="v-achats">{achats_html}</section>
-<section class="view" id="v-composants"><div class="pills cats">{cat_btns}</div><div class="pills sub">{plists}</div>{panels}</section>
-<footer><p>Chaque courbe suit le meilleur prix trouvé parmi les boutiques suivies (offres en stock et vendues par la boutique en priorité ; une offre marketplace n’est retenue que si aucune offre directe n’existe, et elle est alors signalée). Le total d’une configuration est la somme des meilleurs prix de ses composants, boutiques mélangées, livraison non incluse. Stockage de toutes les configurations : SSD SATA 250 Go + disque dur 3,5" 7200 tr/min. Cartes mères : B550 ASUS ou Gigabyte uniquement. Seule la première page de résultats de chaque boutique est lue : pour les catégories génériques, « le moins cher » est celui de cette page, pas forcément du catalogue. Amazon n’est pas suivi : une baisse d’au moins {int(ALERT_DROP*100)} % par rapport à la médiane des 7 derniers jours déclenche un rappel d’aller y regarder.</p></footer>
+<section class="view on" id="v-achats"><h3 class="grp">Récapitulatif</h3>{summary_html}{sections}</section>
+<footer><p>Chaque courbe suit le meilleur prix trouvé parmi les boutiques suivies ({esc(shop_names)}) : offres neuves, en stock et vendues par la boutique en priorité. Une offre marketplace n’est retenue que si aucune offre directe n’existe, et elle est alors signalée. Prix hors livraison. Carte mère et alimentation : la moins chère de la première page de résultats (micro-ATX AM4 DDR4 ; 550 W, hors SFX). Boîtiers : modèles à baies 3,5" internes fixes, disques vissés et rangés, sans façade hot-swap. Amazon n’est pas suivi : une baisse d’au moins {int(ALERT_DROP*100)} % par rapport à la médiane des 7 derniers jours déclenche un rappel d’aller y regarder.</p></footer>
 </main><script>{JS}</script></body></html>'''
 os.makedirs(os.path.join(ROOT, "docs"), exist_ok=True)
 open(os.path.join(ROOT, "docs", "index.html"), "w", encoding="utf-8").write(page)

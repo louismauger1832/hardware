@@ -103,6 +103,7 @@ def main():
     jobs = [(shop, [(p, lambda p=p, cfg=cfg: search(p, cfg)) for p in products]) for shop, cfg in SHOPS.items()]
     jobs += [(shop, [(by_id[pid], lambda u=u, cfg=cfg: cfg["parse"](fetch(u), cfg["base"])) for pid, u in cfg["pages"].items() if pid in by_id])
              for shop, cfg in TARGETED.items()]
+    jobs = [(shop, tasks) for shop, tasks in jobs if tasks]  # boutique sans produit suivi : pas relevée
     for shop, tasks in jobs:
         n_page = n_valid = 0
         errs = []

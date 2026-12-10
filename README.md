@@ -1,12 +1,11 @@
 # Suivi prix hardware (AM4 / DDR4)
 
-Relevés automatiques LDLC, Materiel.net et Rue du Commerce, toutes les 3 heures (Europe/Paris). La GeForce RTX 5060 est aussi relevée sur TopAchat (sources ciblées : `TARGETED` dans `collect.py`). Amazon n'est pas suivi (voir le rappel dans le rapport).
+Relevés automatiques LDLC, Materiel.net et Rue du Commerce (Europe/Paris) pour les **achats restants uniquement** : carte mère micro-ATX AM4, alimentation 550 W, boîtier à grande capacité de disques durs sans hot-swap. Voir `CLAUDE.md` (consigne permanente). Amazon n'est pas suivi (voir le rappel dans le rapport).
 
-- `config/products.csv` : composants suivis (gamme bas/milieu/haut, requête, filtres regex)
-- `config/configs.csv` : configurations (budget, composants)
+- `config/products.csv` : composants suivis (catégorie, caractéristique, requête, filtres regex)
 - `data/prices.csv` : historique des prix. **Append uniquement, ne jamais modifier ni supprimer de lignes.**
 - `data/runs.csv` : statut de chaque relevé par boutique (`ok`, `partiel`, `alerte_0_produit`, `erreur`)
-- `docs/index.html` : rapport généré (graphiques par configuration et par composant, stats 7 j / 30 j)
+- `docs/index.html` : rapport généré (total des achats restants, graphique par composant, stats 7 j / 30 j)
 
 Lancer à la main :
 
